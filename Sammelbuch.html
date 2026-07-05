@@ -52,6 +52,7 @@
   <div id="loading">Sammelbuch lädt…</div>
   <button id="tweaks-btn" title="Tweaks öffnen (oder ? drücken)">&#9881;</button>
   <div id="root" style="position:relative;z-index:1"></div>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
   <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
   <script src="https://unpkg.com/@babel/standalone@7/babel.min.js"></script>
@@ -61,6 +62,88 @@
 // DATA
 // ─────────────────────────────────────────────────────────────
 const APP_VERSION = 'v1.7';
+
+// ─────────────────────────────────────────────────────────────
+// SUPABASE
+// ─────────────────────────────────────────────────────────────
+const SUPA_URL = 'https://spjjxmoutbqubakvshpm.supabase.co';
+const SUPA_KEY = 'sb_publishable_emWxaAYz8pR6ALmN2pk36Q_37vJ1FXW';
+const supa = window.supabase.createClient(SUPA_URL, SUPA_KEY);
+
+async function dbLoadYear(userId, year) {
+  try {
+    const [{ data: ci }, { data: rt }] = await Promise.all([
+      supa.from('check_ins').select('date,level').eq('user_id', userId).eq('year', year),
+      supa.from('routes').select('date,y,g,o,b,r,w,bl,p').eq('user_id', userId).eq('year', year),
+    ]);
+    const checkins = (ci || []).map(r => r.date);
+    const levels = Object.fromEntries((ci || []).filter(r => r.level && r.level !== 'normal').map(r => [r.date, r.level]));
+    const routes = Object.fromEntries((rt || []).map(r => { const { date, ...c } = r; return [date, c]; }));
+    return { checkins, levels, routes };
+  } catch { return null; }
+}
+
+async function dbUpsertCheckin(userId, iso, level) {
+  const year = Number(iso.slice(0, 4));
+  await supa.from('check_ins').upsert(
+    { user_id: userId, date: iso, year, level: level || 'normal' },
+    { onConflict: 'user_id,date' }
+  );
+}
+
+async function dbDeleteCheckin(userId, iso) {
+  await supa.from('check_ins').delete().eq('user_id', userId).eq('date', iso);
+}
+
+async function dbUpsertRoutes(userId, iso, counts) {
+  const year = Number(iso.slice(0, 4));
+  if (!counts || !Object.values(counts).some(v => v > 0)) {
+    await supa.from('routes').delete().eq('user_id', userId).eq('date', iso);
+    return;
+  }
+  await supa.from('routes').upsert(
+    { user_id: userId, date: iso, year, ...counts },
+    { onConflict: 'user_id,date' }
+  );
+}
+
+async function dbLoadSettings(userId) {
+  const { data } = await supa.from('user_settings').select('goal,accent,buddy_name').eq('user_id', userId).maybeSingle();
+  return data;
+}
+
+async function dbSaveSettings(userId, settings) {
+  await supa.from('user_settings').upsert(
+    { user_id: userId, ...settings, updated_at: new Date().toISOString() },
+    { onConflict: 'user_id' }
+  );
+}
+
+async function dbLoadBuddyWeeks(userId) {
+  const { data } = await supa.from('buddy_weeks').select('week_key').eq('user_id', userId);
+  return new Set((data || []).map(r => r.week_key));
+}
+
+async function dbToggleBuddyWeek(userId, weekKey, add) {
+  if (add) await supa.from('buddy_weeks').upsert({ user_id: userId, week_key: weekKey }, { onConflict: 'user_id,week_key' });
+  else await supa.from('buddy_weeks').delete().eq('user_id', userId).eq('week_key', weekKey);
+}
+
+async function dbMigrateLocal(userId) {
+  const key = `sb-supa-ok-${userId}`;
+  if (localStorage.getItem(key)) return;
+  const ops = [];
+  const checkins = loadCheckins(YEAR); const levels = loadLevels(YEAR); const routes = loadRoutes(YEAR);
+  for (const iso of checkins) ops.push(dbUpsertCheckin(userId, iso, levels[iso] || 'normal').catch(() => {}));
+  for (const [iso, c] of Object.entries(routes)) ops.push(dbUpsertRoutes(userId, iso, c).catch(() => {}));
+  const goal = JSON.parse(localStorage.getItem('sb-goal') || '40');
+  const accent = localStorage.getItem('sb-accent') || '#6b6862';
+  const buddy_name = loadBuddyName();
+  ops.push(dbSaveSettings(userId, { goal, accent, buddy_name }).catch(() => {}));
+  for (const wk of loadBuddyWeeks()) ops.push(dbToggleBuddyWeek(userId, wk, true).catch(() => {}));
+  await Promise.allSettled(ops);
+  localStorage.setItem(key, '1');
+}
 const YEAR = new Date().getFullYear();          // aktuelles Jahr — rollt automatisch weiter
 const TODAY = (() => { const d = new Date(); d.setHours(0,0,0,0); return d; })();
 
@@ -521,6 +604,83 @@ function ActivityRow({ types=[], todayISO, activities={}, onToggle }) {
           </button>
         );
       })}
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────
+// AUTH CARD
+// ─────────────────────────────────────────────────────────────
+function AuthCard({ onClose }) {
+  const [email, setEmail] = React.useState('');
+  const [sent, setSent] = React.useState(false);
+  const [loading, setLoading] = React.useState(false);
+  const [error, setError] = React.useState('');
+  const [phase, setPhase] = React.useState('in');
+
+  React.useEffect(() => { const t = setTimeout(() => setPhase('settle'), 80); return () => clearTimeout(t); }, []);
+
+  const dismiss = React.useCallback(() => { setPhase('out'); setTimeout(onClose, 350); }, [onClose]);
+
+  const send = async () => {
+    if (!email.trim()) return;
+    setLoading(true); setError('');
+    const { error: err } = await supa.auth.signInWithOtp({
+      email: email.trim(),
+      options: { emailRedirectTo: window.location.href },
+    });
+    setLoading(false);
+    if (err) setError(err.message);
+    else setSent(true);
+  };
+
+  const overlay = {
+    position:'absolute', inset:0, zIndex:200,
+    background:'rgba(246,242,234,0.97)',
+    backdropFilter:'blur(14px)', WebkitBackdropFilter:'blur(14px)',
+    display:'flex', flexDirection:'column', alignItems:'center', justifyContent:'center',
+    padding:'0 32px',
+    opacity: phase === 'out' ? 0 : 1,
+    transform: phase === 'in' ? 'translateY(16px)' : 'translateY(0)',
+    transition:'opacity .35s, transform .35s cubic-bezier(.3,.7,.4,1)',
+  };
+  const inputStyle = {
+    width:'100%', maxWidth:310, padding:'12px 16px', borderRadius:12,
+    border:'1px solid rgba(41,38,27,0.22)', background:'#fbf8f1',
+    fontFamily:'system-ui', fontSize:16, color:'#29261b',
+    outline:'none', boxSizing:'border-box', marginBottom:10,
+  };
+  const btnPrimary = (disabled) => ({
+    width:'100%', maxWidth:310, padding:'13px 0', borderRadius:12,
+    border:'none', background:'#29261b', color:'#f6f2ea',
+    fontFamily:'system-ui', fontSize:15, fontWeight:600, cursor: disabled ? 'default' : 'pointer',
+    opacity: disabled ? 0.45 : 1, marginBottom:14,
+  });
+
+  return (
+    <div style={overlay}>
+      <div style={{ fontFamily:'Newsreader,serif', fontSize:26, color:'#29261b', marginBottom:6, textAlign:'center' }}>Sammelbuch Sync</div>
+      {!sent ? (<>
+        <div style={{ fontFamily:'Newsreader,serif', fontStyle:'italic', fontSize:15, color:'rgba(41,38,27,0.62)', lineHeight:1.55, textAlign:'center', marginBottom:26, maxWidth:300 }}>
+          E-Mail eingeben — kein Passwort. Daten werden auf all deinen Geräten synchronisiert.
+        </div>
+        <input type="email" autoFocus value={email} onChange={e => setEmail(e.target.value)}
+          onKeyDown={e => e.key === 'Enter' && send()} placeholder="deine@email.ch" style={inputStyle}/>
+        {error && <div style={{ fontSize:12, color:'#b3543a', marginBottom:8, textAlign:'center' }}>{error}</div>}
+        <button onClick={send} disabled={loading || !email.trim()} style={btnPrimary(loading || !email.trim())}>
+          {loading ? '…' : 'Magic Link senden'}
+        </button>
+        <button onClick={dismiss} style={{ appearance:'none', border:'none', background:'transparent', fontFamily:'Newsreader,serif', fontStyle:'italic', fontSize:14, color:'rgba(41,38,27,0.42)', cursor:'pointer' }}>
+          Ohne Anmeldung weiter
+        </button>
+      </>) : (<>
+        <div style={{ fontSize:44, marginBottom:18 }}>✉️</div>
+        <div style={{ fontFamily:'Newsreader,serif', fontSize:20, color:'#29261b', marginBottom:8, textAlign:'center' }}>Link gesendet!</div>
+        <div style={{ fontFamily:'Newsreader,serif', fontStyle:'italic', fontSize:15, color:'rgba(41,38,27,0.62)', lineHeight:1.55, textAlign:'center', marginBottom:26, maxWidth:300 }}>
+          Schau in dein E-Mail-Postfach und tippe den Link an — danach bist du eingeloggt.
+        </div>
+        <button onClick={dismiss} style={{ appearance:'none', border:'0.5px solid rgba(41,38,27,0.25)', background:'transparent', padding:'12px 32px', borderRadius:12, fontFamily:'system-ui', fontSize:15, color:'#29261b', cursor:'pointer' }}>OK</button>
+      </>)}
     </div>
   );
 }
@@ -1624,15 +1784,21 @@ function App() {
   const [horoskopVisible, setHoroskopVisible]=React.useState(false);
   const [buddyWeeks, setBuddyWeeks]=React.useState(loadBuddyWeeks);
   const [buddyName, setBuddyName]=React.useState(()=>loadAppData().buddyName);
+  const [supaUser, setSupaUser]=React.useState(null);
+  const [syncState, setSyncState]=React.useState('idle'); // 'idle'|'syncing'|'ok'|'error'
+  const [authOpen, setAuthOpen]=React.useState(false);
 
   const onBuddyConfirm=(wk)=>{
     const next=new Set(buddyWeeks); next.add(wk); saveBuddyWeeks(next); setBuddyWeeks(next);
+    if (supaUser) dbToggleBuddyWeek(supaUser.id, wk, true).catch(()=>{});
   };
   const onBuddyRevoke=(wk)=>{
     const next=new Set(buddyWeeks); next.delete(wk); saveBuddyWeeks(next); setBuddyWeeks(next);
+    if (supaUser) dbToggleBuddyWeek(supaUser.id, wk, false).catch(()=>{});
   };
   const setBuddyNamePersist=(name)=>{
     localStorage.setItem('sb-buddy-name', name); setBuddyName(name);
+    if (supaUser) dbSaveSettings(supaUser.id, { goal:appData.goal, accent:appData.accent, buddy_name:name }).catch(()=>{});
   };
 
   const [activityTypes, setActivityTypes]=React.useState(loadActivityTypes);
@@ -1659,6 +1825,44 @@ function App() {
   // Remove loading indicator once React has mounted
   React.useEffect(() => { document.getElementById('loading')?.remove(); }, []);
 
+  // ── Supabase Auth ─────────────────────────────────────────
+  React.useEffect(() => {
+    const doSync = async (user) => {
+      setSupaUser(user);
+      setSyncState('syncing');
+      try {
+        await dbMigrateLocal(user.id);
+        const [yearData, settings, dbBW] = await Promise.all([
+          dbLoadYear(user.id, YEAR),
+          dbLoadSettings(user.id),
+          dbLoadBuddyWeeks(user.id),
+        ]);
+        if (yearData) {
+          if (yearData.checkins.length) localStorage.setItem(`sb-checkins-${YEAR}`, JSON.stringify(yearData.checkins));
+          if (Object.keys(yearData.levels).length) localStorage.setItem(`sb-levels-${YEAR}`, JSON.stringify(yearData.levels));
+          if (Object.keys(yearData.routes).length) localStorage.setItem(`sb-routes-${YEAR}`, JSON.stringify(yearData.routes));
+        }
+        if (settings) {
+          if (settings.goal != null) localStorage.setItem('sb-goal', JSON.stringify(settings.goal));
+          if (settings.accent) localStorage.setItem('sb-accent', settings.accent);
+          if (settings.buddy_name) localStorage.setItem('sb-buddy-name', settings.buddy_name);
+        }
+        if (dbBW.size > 0) { saveBuddyWeeks(dbBW); setBuddyWeeks(dbBW); }
+        setAppData(() => ({ ...loadAppData(), checkins: loadCheckins(YEAR), levels: loadLevels(YEAR), routes: loadRoutes(YEAR) }));
+        setSyncState('ok');
+      } catch { setSyncState('error'); }
+    };
+
+    supa.auth.getSession().then(({ data: { session } }) => {
+      if (session?.user) doSync(session.user);
+    });
+    const { data: { subscription } } = supa.auth.onAuthStateChange((_ev, session) => {
+      if (session?.user) doSync(session.user);
+      else { setSupaUser(null); setSyncState('idle'); }
+    });
+    return () => subscription.unsubscribe();
+  }, []); // eslint-disable-line
+
   // Check-ins & Level neu laden, wenn das angezeigte Jahr wechselt
   React.useEffect(()=>{ setAppData((d)=>({...d, checkins: loadCheckins(year), levels: loadLevels(year), routes: loadRoutes(year)})); setActivities(loadActivities(year)); },[year]);
 
@@ -1683,6 +1887,7 @@ function App() {
       const justEarned=earnedBadges(computeStats(next)).filter((b)=>b.earned&&!prevEarned.has(b.id));
       localStorage.setItem(`sb-checkins-${YEAR}`,JSON.stringify(next));
       setAppData((d)=>({...d,checkins:next}));
+      if (supaUser) dbUpsertCheckin(supaUser.id, todayISO, 'normal').catch(()=>{});
       // Horoskop nach Check-in zeigen wenn heute noch nicht gesehen
       if (!hasSeenHoroskopToday(todayISO)) setHoroskopVisible(true);
       if (justEarned.length>0) setNewlyEarnedBadges(justEarned);
@@ -1709,6 +1914,7 @@ function App() {
     if (Object.keys(map).length) localStorage.setItem(`sb-levels-${year}`,JSON.stringify(map));
     else localStorage.removeItem(`sb-levels-${year}`);
     setAppData((d)=>({...d,levels:map}));
+    if (supaUser && appData.checkins.includes(iso)) dbUpsertCheckin(supaUser.id, iso, level).catch(()=>{});
   };
 
   const setDayRoutes=(iso, counts)=>{
@@ -1717,15 +1923,18 @@ function App() {
     if (Object.keys(map).length) localStorage.setItem(`sb-routes-${year}`,JSON.stringify(map));
     else localStorage.removeItem(`sb-routes-${year}`);
     setAppData((d)=>({...d,routes:map}));
+    if (supaUser) dbUpsertRoutes(supaUser.id, iso, counts).catch(()=>{});
   };
 
   const setGoal=(goal)=>{
     localStorage.setItem('sb-goal',JSON.stringify(goal));
     setAppData((d)=>({...d,goal}));
+    if (supaUser) dbSaveSettings(supaUser.id, { goal, accent:appData.accent, buddy_name:buddyName }).catch(()=>{});
   };
   const setAccent=(accent)=>{
     localStorage.setItem('sb-accent',accent);
     setAppData((d)=>({...d,accent}));
+    if (supaUser) dbSaveSettings(supaUser.id, { goal:appData.goal, accent, buddy_name:buddyName }).catch(()=>{});
   };
   // Einzelnen Tag im angezeigten Jahr nachtragen/löschen
   const toggleDay=(iso)=>{
@@ -1740,6 +1949,10 @@ function App() {
       if (Object.keys(map).length) localStorage.setItem(`sb-levels-${year}`,JSON.stringify(map)); else localStorage.removeItem(`sb-levels-${year}`);
     }
     setAppData((d)=>({...d,checkins:next,levels:map}));
+    if (supaUser) {
+      if (removing) dbDeleteCheckin(supaUser.id, iso).catch(()=>{});
+      else dbUpsertCheckin(supaUser.id, iso, map[iso]||'normal').catch(()=>{});
+    }
   };
 
   // Backup: alle sb-* Schlüssel als JSON-Datei herunterladen
@@ -1809,6 +2022,7 @@ function App() {
         {nachtragenOpen&&<NachtragenDialog year={year} checkins={appData.checkins} accent={appData.accent} levels={appData.levels} routes={appData.routes} onToggle={toggleDay} onSetLevel={setDayLevel} onSetRoutes={setDayRoutes} onClose={()=>setNachtragenOpen(false)}/>}
         {levelPromptISO&&<LevelPrompt accent={appData.accent} currentLevel={appData.levels[levelPromptISO]||'normal'} onPick={(lv)=>{ setDayLevel(levelPromptISO,lv); setLevelPromptISO(null); setGradePromptISO(todayISO); }} onClose={()=>{ setLevelPromptISO(null); setGradePromptISO(todayISO); }}/>}
         {gradePromptISO&&<GradePrompt initial={appData.routes[gradePromptISO]||{}} onSave={(counts)=>{ setDayRoutes(gradePromptISO,counts); setGradePromptISO(null); }} onClose={()=>setGradePromptISO(null)}/>}
+        {authOpen&&<AuthCard onClose={()=>setAuthOpen(false)}/>}
       </div>
 
       <TweaksPanel title="Tweaks">
@@ -1835,6 +2049,18 @@ function App() {
             <div className="twk-lbl"><span>Name des Buddy</span></div>
             <input type="text" value={buddyName} onChange={(e)=>setBuddyNamePersist(e.target.value)} placeholder="Kollegin" style={{ border:'0.5px solid rgba(41,38,27,0.2)', borderRadius:7, padding:'5px 8px', fontFamily:'inherit', fontSize:12, background:'rgba(0,0,0,0.04)', color:'#29261b', outline:'none', width:'100%', boxSizing:'border-box' }}/>
           </div>
+        </TweakSection>
+        <TweakSection label="Synchronisation">
+          {supaUser ? (<>
+            <div style={{fontSize:11,color:'rgba(41,38,27,0.65)',lineHeight:1.4,wordBreak:'break-all'}}>{supaUser.email}</div>
+            <div style={{fontSize:10,color: syncState==='ok'?'#3a9a3a': syncState==='error'?'#b3543a':'rgba(41,38,27,0.4)',marginTop:3}}>
+              {syncState==='ok'?'✓ Synchronisiert': syncState==='syncing'?'⟳ Sync läuft…': syncState==='error'?'⚠ Sync fehlgeschlagen':''}
+            </div>
+            <TweakButton label="Abmelden" secondary onClick={()=>supa.auth.signOut()}/>
+          </>) : (<>
+            <div style={{fontSize:11,color:'rgba(41,38,27,0.6)',lineHeight:1.4}}>Mit E-Mail anmelden für geräteübergreifende Synchronisation.</div>
+            <TweakButton label="Anmelden / Registrieren" onClick={()=>setAuthOpen(true)}/>
+          </>)}
         </TweakSection>
         <TweakSection label="Aktivitäten">
           <TweakActivityEditor types={activityTypes} onChange={setActivityTypesPersist}/>
