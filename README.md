@@ -7,7 +7,7 @@ Dein digitales Boulder-Jahressammelbuch: ein Tap nach der Halle, und dein Jahr f
 - Stempelt einen Boulderhallen-Besuch für den heutigen Tag und zeigt Jahres-, Monats- und Streak-Statistiken.
 - Erfasst für jeden Besuch eine Anstrengungsstufe und optionale Boulder-Grade.
 - Schaltet Erfolge frei, zeigt ein tägliches Boulder-Horoskop und führt eine gemeinsame Wochen-Streak mit einem Buddy.
-- Lässt vergangene Tage nachtragen und frühere Jahre anzeigen.
+- Lässt vergangene Tage nachtragen, frühere Jahre anzeigen und frei konfigurierbare Zusatzaktivitäten wie Yoga, Kraft oder Laufen mitzählen.
 - Speichert alle Daten im `localStorage` des Browsers und kann sie als JSON-Backup exportieren bzw. wieder importieren.
 - Installiert sich als Progressive Web App (PWA). App-Shell und Laufzeitbibliotheken werden beim ersten erfolgreichen Laden gecacht; Google Fonts werden bei Bedarf nachgeladen und zwischengespeichert.
 
@@ -29,10 +29,10 @@ Für PWA-Installation und den Service Worker muss die App über `http://localhos
 
 1. Beim ersten Start ein Jahresziel wählen.
 2. Nach der Session auf **„Heute gebouldert“** tippen.
-3. Über das Zahnrad lassen sich Akzentfarbe, Ziel, Animation und Buddy-Name ändern, Tage nachtragen sowie Backups sichern oder laden.
+3. Über das Zahnrad lassen sich Akzentfarbe, Ziel, Animation, Buddy-Name und Zusatzaktivitäten ändern, Tage nachtragen sowie Backups sichern oder laden.
 4. Die Tabs unten wechseln zwischen Sammeln, Erfolgen und Jahr.
 
-Die Daten bleiben bewusst auf dem jeweiligen Gerät und Browserprofil. Ein Browserdaten-Reset entfernt sie; vor einem Geräte- oder Browserwechsel deshalb im Bereich **Daten** ein Backup herunterladen und danach wieder importieren.
+Die Daten bleiben bewusst auf dem jeweiligen Gerät und Browserprofil. Dazu gehören Besuche, Anstrengungsstufen, Boulder-Grade, Buddy-Wochen, Ziel, Akzentfarbe, Horoskop-Status und die frei angelegten Zusatzaktivitäten samt Jahreszählung. Ein Browserdaten-Reset entfernt sie; vor einem Geräte- oder Browserwechsel deshalb im Bereich **Daten** ein Backup herunterladen und danach wieder importieren.
 
 ## Projektstruktur
 
