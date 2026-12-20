@@ -60,9 +60,28 @@
 // ─────────────────────────────────────────────────────────────
 // DATA
 // ─────────────────────────────────────────────────────────────
-const APP_VERSION = 'v1.7';
+const APP_VERSION = 'v1.8';
 const YEAR = new Date().getFullYear();          // aktuelles Jahr — rollt automatisch weiter
 const TODAY = (() => { const d = new Date(); d.setHours(0,0,0,0); return d; })();
+
+// GPS-Check-in: Minimum Boulder Leutsch, Leutschenbachstrasse 44, 8050 Zürich.
+const GYM = { name:'Minimum Leutsch', lat:47.41594, lon:8.55469 };
+const GYM_RADIUS_M = 120;          // + bis 80 m GPS-Ungenauigkeit
+const GPS_KEY = 'sb-gps-checkin';
+const GPS_OPTIONS = { enableHighAccuracy:true, timeout:20000, maximumAge:60000 };
+function distanceMeters(lat1, lon1, lat2, lon2) {
+  const rad=(d)=>d*Math.PI/180, R=6371000;
+  const h=Math.sin(rad(lat2-lat1)/2)**2+Math.cos(rad(lat1))*Math.cos(rad(lat2))*Math.sin(rad(lon2-lon1)/2)**2;
+  return 2*R*Math.asin(Math.min(1,Math.sqrt(h)));
+}
+function checkGymPosition(coords) {
+  if (!coords||!Number.isFinite(coords.latitude)||!Number.isFinite(coords.longitude)) return { atGym:false, distance:null, reason:'invalid' };
+  const accuracy=Number.isFinite(coords.accuracy)?coords.accuracy:300;
+  const distance=Math.round(distanceMeters(coords.latitude,coords.longitude,GYM.lat,GYM.lon));
+  if (accuracy>300) return { atGym:false, distance, reason:'inaccurate' };
+  const atGym=distance<=GYM_RADIUS_M+Math.min(accuracy,80);
+  return { atGym, distance, reason:atGym?'inside':'outside' };
+}
 
 function hasSeenHoroskopToday(todayISO) {
   return localStorage.getItem('sb-horoskop-seen') === todayISO;
@@ -1032,7 +1051,7 @@ function VizSegment({ value, onChange }) {
   );
 }
 
-function SammelnScreen({ stats, accent, viz, setViz, goal, onCheckin, checkedInToday, todayISO, showDemo, year=YEAR, levels={}, routes={}, onToggleDay, onSetLevel, onNachtragen, checkins=[], buddyWeeks, buddyName, onBuddyConfirm, onBuddyRevoke, activityTypes=[], activities={}, onToggleActivity }) {
+function SammelnScreen({ stats, accent, viz, setViz, goal, onCheckin, checkedInToday, todayISO, showDemo, year=YEAR, levels={}, routes={}, onToggleDay, onSetLevel, onNachtragen, checkins=[], buddyWeeks, buddyName, onBuddyConfirm, onBuddyRevoke, activityTypes=[], activities={}, onToggleActivity, gpsHint='' }) {
   const remaining=Math.max(0,goal-stats.total);
   const goalPct=Math.min(100,Math.round((stats.total/goal)*100));
   const viewingPast=year!==YEAR;
@@ -1082,6 +1101,7 @@ function SammelnScreen({ stats, accent, viz, setViz, goal, onCheckin, checkedInT
         <div style={{ fontSize:12, color:'rgba(41,38,27,0.45)', marginTop:10, textAlign:'center', fontFamily:'system-ui' }}>
           {viewingPast?`Vergangenes Jahr · ${stats.total} Besuche.`:checkedInToday?`Nice. #${stats.total} dieses Jahr.`:showDemo?`Demo · ${stats.total} Besuche angezeigt.`:`Noch ${remaining} bis zum Jahresziel.`}
         </div>
+        {gpsHint&&!showDemo&&!viewingPast&&!checkedInToday&&<div style={{ fontSize:11, color:'rgba(41,38,27,0.4)', marginTop:4, textAlign:'center', fontFamily:'system-ui' }}>📍 {gpsHint}</div>}
         {!showDemo&&!viewingPast&&onToggleActivity&&<ActivityRow types={activityTypes} todayISO={todayISO} activities={activities} onToggle={onToggleActivity}/>}
         {!showDemo&&onNachtragen&&(
           <button onClick={onNachtragen} style={{ display:'block', margin:'14px auto 0', padding:'8px 16px', background:'transparent', border:'0.5px solid rgba(41,38,27,0.2)', borderRadius:999, fontFamily:'system-ui', fontSize:13, fontWeight:500, color:'rgba(41,38,27,0.7)', cursor:'pointer' }}>＋ Vergangenen Tag nachtragen</button>
@@ -1675,6 +1695,49 @@ function App() {
   const checkedInToday=activeCheckins.includes(todayISO);
 
   const onCheckin=()=>{ if (!showDemo && !checkedInToday && year===YEAR) setCheckinActive(true); };
+
+  // GPS-Check-in: solange die App offen ist, wird der Standort beim Öffnen und alle 2 Minuten geprüft.
+  // Liegt er in der Minimum Leutsch, wird heute automatisch gestempelt. Der Standort wird nicht gespeichert.
+  // Eine Web-App kann nicht im Hintergrund orten — die App muss in der Halle geöffnet werden.
+  const [gpsOn, setGpsOn]=React.useState(()=>localStorage.getItem(GPS_KEY)==='1');
+  const [gpsStatus, setGpsStatus]=React.useState('');
+  const onCheckinRef=React.useRef(onCheckin);
+  onCheckinRef.current=onCheckin;
+  const setGpsPreference=(on)=>{
+    if (on&&!navigator.geolocation) { alert('Dieses Gerät bietet keinen Standortzugriff an.'); return; }
+    setGpsOn(on); setGpsStatus('');
+    if (on) localStorage.setItem(GPS_KEY,'1'); else localStorage.removeItem(GPS_KEY);
+  };
+  const gpsActive=gpsOn&&!showDemo&&!checkedInToday&&year===YEAR&&!checkinActive;
+  React.useEffect(()=>{
+    if (!gpsActive||!navigator.geolocation) return;
+    let cancelled=false, busy=false, last=0;
+    const probe=()=>{
+      if (cancelled||busy||document.hidden||Date.now()-last<60000) return;
+      busy=true; last=Date.now(); setGpsStatus('Standort wird geprüft…');
+      navigator.geolocation.getCurrentPosition((pos)=>{
+        busy=false;
+        if (cancelled) return;
+        const r=checkGymPosition(pos.coords);
+        if (r.atGym) { setGpsStatus(`Du bist in der ${GYM.name}.`); onCheckinRef.current(); }
+        else if (r.reason==='inaccurate') setGpsStatus('Standort zu ungenau, versuche es gleich nochmal.');
+        else {
+          const away=r.distance>=1000?`${(r.distance/1000).toFixed(1).replace('.',',')} km`:`${r.distance} m`;
+          setGpsStatus(`Auto-Check-in aktiv · ${GYM.name} ist ${away} entfernt.`);
+        }
+      },(error)=>{
+        busy=false;
+        if (cancelled) return;
+        if (error.code===1) { setGpsOn(false); localStorage.removeItem(GPS_KEY); setGpsStatus(''); alert('Standortzugriff wurde nicht erlaubt. GPS-Check-in ist ausgeschaltet. Erlaube den Standort in den Einstellungen deines Geräts und schalte ihn hier wieder ein.'); }
+        else setGpsStatus('Auto-Check-in aktiv · Standort gerade nicht verfügbar.');
+      },GPS_OPTIONS);
+    };
+    probe();
+    const timer=setInterval(probe,120000);
+    document.addEventListener('visibilitychange',probe);
+    window.addEventListener('focus',probe);
+    return ()=>{ cancelled=true; clearInterval(timer); document.removeEventListener('visibilitychange',probe); window.removeEventListener('focus',probe); };
+  },[gpsActive]);
   const onCheckinDone=()=>{
     setCheckinActive(false);
     if (!showDemo && !checkedInToday) {
@@ -1797,7 +1860,7 @@ function App() {
         onChange={(e)=>{ const f=e.target.files&&e.target.files[0]; if (f) importData(f); e.target.value=''; }}/>
       <div style={{ position:'absolute', inset:0, background:'#f6f2ea', color:'#29261b', overflow:'hidden' }}>
         <div style={{ position:'absolute', inset:0, overflowY:'auto', overflowX:'hidden', WebkitOverflowScrolling:'touch' }}>
-          {tab==='sammeln'&&<SammelnScreen stats={stats} accent={appData.accent} viz={viz} setViz={setViz} goal={appData.goal} onCheckin={onCheckin} checkedInToday={checkedInToday} todayISO={todayISO} showDemo={showDemo} year={year} levels={activeLevels} routes={showDemo?{}:appData.routes} onToggleDay={toggleDay} onSetLevel={setDayLevel} onNachtragen={()=>setNachtragenOpen(true)} checkins={activeCheckins} buddyWeeks={buddyWeeks} buddyName={buddyName} onBuddyConfirm={onBuddyConfirm} onBuddyRevoke={onBuddyRevoke} activityTypes={activityTypes} activities={showDemo?{}:activities} onToggleActivity={toggleActivity}/>}
+          {tab==='sammeln'&&<SammelnScreen stats={stats} accent={appData.accent} viz={viz} setViz={setViz} goal={appData.goal} onCheckin={onCheckin} checkedInToday={checkedInToday} todayISO={todayISO} showDemo={showDemo} year={year} levels={activeLevels} routes={showDemo?{}:appData.routes} onToggleDay={toggleDay} onSetLevel={setDayLevel} onNachtragen={()=>setNachtragenOpen(true)} checkins={activeCheckins} buddyWeeks={buddyWeeks} buddyName={buddyName} onBuddyConfirm={onBuddyConfirm} onBuddyRevoke={onBuddyRevoke} activityTypes={activityTypes} activities={showDemo?{}:activities} onToggleActivity={toggleActivity} gpsHint={gpsActive?gpsStatus:''}/>}
           {tab==='erfolge'&&<ErfolgeScreen stats={stats} badges={badges}/>}
           {tab==='jahr'&&<JahrScreen stats={stats} badges={badges} accent={appData.accent} year={year} levels={activeLevels} activityTypes={activityTypes} activities={activities}/>}
         </div>
@@ -1818,6 +1881,10 @@ function App() {
         <TweakSection label="Visualisierung">
           <TweakRadio label="Ansicht" value={viz} options={[{value:'heat',label:'Jahr'},{value:'month',label:'Monat'}]} onChange={setViz}/>
           <TweakSlider label="Jahresziel" value={appData.goal} min={10} max={120} step={5} unit=" Bes." onChange={setGoal}/>
+        </TweakSection>
+        <TweakSection label="GPS-Check-in">
+          <TweakToggle label={`Automatisch stempeln in der ${GYM.name}`} value={gpsOn} onChange={setGpsPreference}/>
+          <div style={{ fontSize:11, color:'rgba(41,38,27,.6)', lineHeight:1.5 }}>Wenn die App offen ist, prüft sie deinen Standort (nur auf diesem Gerät, er wird nicht gespeichert). Bist du in der Halle, wird der Tag gestempelt.</div>
         </TweakSection>
         <TweakSection label="Check-in">
           <TweakRadio label="Animation" value={motion} options={[{value:'stamp',label:'Stempel'},{value:'fill',label:'Füllen'},{value:'rustle',label:'Rascheln'}]} onChange={setMotion}/>
